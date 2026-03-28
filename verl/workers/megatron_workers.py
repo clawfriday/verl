@@ -270,7 +270,10 @@ class ActorRolloutRefWorker(MegatronWorker, DistProfilerExtension):
         # 3. and apply the following patch in ray==2.10, https://github.com/ray-project/ray/pull/44385
         if not torch.distributed.is_initialized():
             set_numa_affinity()
-            rank = int(os.environ["LOCAL_RANK"])
+            if torch.cuda.device_count() == 1:
+                rank = 0
+            else:
+                rank = int(os.environ["LOCAL_RANK"])
             torch.distributed.init_process_group(
                 backend=f"cpu:gloo,{get_device_name()}:{get_nccl_backend()}",
                 timeout=datetime.timedelta(seconds=self.config.get("nccl_timeout", 600)),
@@ -549,6 +552,16 @@ class ActorRolloutRefWorker(MegatronWorker, DistProfilerExtension):
 
     @register(dispatch_mode=Dispatch.ONE_TO_ALL)
     def init_model(self):
+        # Enable memory history before any GPU allocations (required for useful snapshots in visualizer)
+        if self._is_rollout and hasattr(self, "profiler") and getattr(self.profiler, "_impl", None) is not None:
+            if hasattr(self.profiler._impl, "sampler"):
+                try:
+                    from verl.utils.memory_utils import enable_memory_visualize
+
+                    enable_memory_visualize(trace_alloc_max_entries=100_000, stack_depth=32)
+                except Exception as e:
+                    logger.warning(f"[init_model] enable_memory_visualize failed: {e}")
+
         if self.config.model.get("external_lib", None) is not None:
             # This is used to import external_lib into the huggingface systems
             import importlib
@@ -753,6 +766,11 @@ class ActorRolloutRefWorker(MegatronWorker, DistProfilerExtension):
         micro_batch_size = self.config.actor.ppo_micro_batch_size_per_gpu
         data.meta_info["micro_batch_size"] = micro_batch_size
         dataloader = self.actor.make_minibatch_iterator(data=data)
+        # Flush PyTorch allocator cache before actor backward pass so that NCCL can
+        # allocate its ring-buffer (10 MiB) when the EP communicator is lazily
+        # initialized during the first backward.  Without this, the cache from ref
+        # log-prob computation fills GPU memory and leaves <10 MiB free for NCCL.
+        aggressive_empty_cache(force_sync=True)
         with Timer(name="update_policy", logger=None) as timer:
             metrics = self.actor.update_policy(dataloader=dataloader)
         delta_time = timer.last
@@ -972,7 +990,13 @@ class ActorRolloutRefWorker(MegatronWorker, DistProfilerExtension):
             try:
                 # Try to use the profiler's memory snapshot functionality
                 if hasattr(self.profiler._impl, "sampler"):
-                    out_dir = OmegaConf.select(self.config, "actor.profiler.save_path") or "."
+                    out_dir = (
+                        OmegaConf.select(self.config, "actor.profiler.save_path")
+                        or OmegaConf.select(self.config, "rollout.profiler.save_path")
+                        or OmegaConf.select(self.config, "actor_rollout_ref.actor.profiler.save_path")
+                        or OmegaConf.select(self.config, "global_profiler.save_path")
+                        or "."
+                    )
                     self.profiler._impl.sampler.dump_memory_snapshot(out_dir=out_dir, tag=tag, sub_dir=sub_dir)
             except Exception as e:
                 # Log a warning if memory snapshot fails. This might be expected if the profiler doesn't support it.
@@ -1011,7 +1035,10 @@ class CriticWorker(MegatronWorker, DistProfilerExtension):
         # 3. and apply the following patch in ray==2.10, https://github.com/ray-project/ray/pull/44385
         if not torch.distributed.is_initialized():
             set_numa_affinity()
-            rank = int(os.environ["LOCAL_RANK"])
+            if torch.cuda.device_count() == 1:
+                rank = 0
+            else:
+                rank = int(os.environ["LOCAL_RANK"])
             torch.distributed.init_process_group(
                 backend=get_nccl_backend(),
                 timeout=datetime.timedelta(seconds=self.config.get("nccl_timeout", 600)),

@@ -12,12 +12,15 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import ctypes
+import gc
 import os
 import time
 from datetime import datetime
 from pprint import pprint
 from typing import Any
 
+import psutil
 import ray
 from tqdm import tqdm
 
@@ -156,7 +159,10 @@ class FullyAsyncTrainer(SeparateRayPPOTrainer):
             from verl.trainer.main_ppo import create_rl_dataset
             from verl.utils.dataset.rl_dataset import collate_fn
 
-            val_dataset = create_rl_dataset(config.data.val_files, config.data, tokenizer, processor)
+            val_dataset = create_rl_dataset(
+                config.data.val_files, config.data, tokenizer, processor,
+                max_samples=config.data.get("val_max_samples", -1),
+            )
             rollout_gpus = config.rollout.nnodes * config.rollout.n_gpus_per_node
             print(f"[FullyAsyncTrainer] split before val_dataset total len: {len(val_dataset)}")
             split_dataset = val_dataset.split(total_gpus)
@@ -258,12 +264,19 @@ class FullyAsyncTrainer(SeparateRayPPOTrainer):
         return 0, batch
 
     def _create_actor_rollout_classes(self):
+        # Resolve OmegaConf interpolations while the full config tree is available.
+        # When actor_rollout_ref is serialized to Ray workers, cross-tree references
+        # (global_profiler.*, etc.) break because the parent config is no longer reachable.
+        from omegaconf import OmegaConf
+        resolved_config = OmegaConf.to_container(self.config.actor_rollout_ref, resolve=True)
+        resolved_config = OmegaConf.create(resolved_config)
+
         # create actor
         for role in [self.train_role]:
             resource_pool = self.resource_pool_manager.get_resource_pool(role)
             role_cls = RayClassWithInitArgs(
                 cls=self.role_worker_mapping[role],
-                config=self.config.actor_rollout_ref,
+                config=resolved_config,
                 role=str(role),
             )
             self.resource_pool_to_cls[resource_pool][str(role)] = role_cls
@@ -291,12 +304,39 @@ class FullyAsyncTrainer(SeparateRayPPOTrainer):
         1. Ray resource pools from configuration
         2. Worker groups for each role (actor, critic, etc.)
         """
+        self._propagate_total_training_steps()
         # self._init_async_objects()
         self._init_resource_pools()
         self._create_worker_classes()
         self._init_worker_groups()
         self._init_models()
         await self._init_async_rollout_manager()
+
+    def _propagate_total_training_steps(self):
+        """Inject total_training_steps into optimizer configs before model init.
+
+        The standard RayPPOTrainer does this in its fit() method, but the
+        fully-async trainer calls init_workers (which builds the optimizer)
+        before fit() is reached. Without this, lr_decay_steps defaults to -1
+        and Megatron's OptimizerParamScheduler raises an assertion.
+        """
+        from omegaconf import OmegaConf, open_dict
+
+        total_training_steps = getattr(self.config.trainer, "total_training_steps", None)
+        if total_training_steps is None or total_training_steps <= 0:
+            # trainer.total_training_steps=0 from defaults; use user-set actor optim or fallback
+            total_training_steps = OmegaConf.select(
+                self.config, "actor_rollout_ref.actor.optim.total_training_steps"
+            )
+            if total_training_steps is None or total_training_steps <= 0:
+                total_training_steps = 10000  # fallback to avoid lr_decay_steps assertion
+
+        with open_dict(self.config):
+            if OmegaConf.select(self.config, "actor_rollout_ref.actor.optim"):
+                self.config.actor_rollout_ref.actor.optim.total_training_steps = total_training_steps
+            if OmegaConf.select(self.config, "critic.optim"):
+                self.config.critic.optim.total_training_steps = total_training_steps
+        print(f"[FullyAsyncTrainer] Propagated total_training_steps={total_training_steps} to optimizer configs")
 
     async def _init_async_rollout_manager(self):
         # use async rollout do validate
@@ -380,7 +420,7 @@ class FullyAsyncTrainer(SeparateRayPPOTrainer):
             ray.get(self.param_synchronizer.wait_last_valid.remote())
             self._log_validation_data()
         self.progress_bar.close()
-        self._fit_save_checkpoint()
+        self._fit_save_checkpoint(is_last_step=True)
 
     async def fit_step(self, batch_dict: dict = None):
         """
@@ -478,7 +518,7 @@ class FullyAsyncTrainer(SeparateRayPPOTrainer):
         )
         await self._trigger_parameter_sync_after_step()
 
-    def _fit_save_checkpoint(self):
+    def _fit_save_checkpoint(self, is_last_step: bool = False):
         timing_raw = self.timing_raw
         # Check if the ESI (Elastic Server Instance)/training plan is close to expiration.
         esi_close_to_expiration = should_save_ckpt_esi(
@@ -493,19 +533,31 @@ class FullyAsyncTrainer(SeparateRayPPOTrainer):
         # 3. The current step number is a multiple of the save frequency.
         # 4. The ESI(Elastic Server Instance)/training plan is close to expiration.
         if self.config.trainer.save_freq > 0 and (
-            self.current_param_version % self.config.trainer.save_freq == 0 or esi_close_to_expiration
+            is_last_step
+            or self.current_param_version % self.config.trainer.save_freq == 0
+            or esi_close_to_expiration
         ):
+            if self.current_param_version == self.last_ckpt_version and self.global_steps > 1:
+                return
             if esi_close_to_expiration:
                 print("Force saving checkpoint: ESI instance expiration approaching.")
             with marked_timer("save_checkpoint", timing_raw, color="green"):
                 # sleep replicas to avoid OOM during checkpoint saving
                 # self.checkpoint_manager.sleep_replicas()
                 self._save_checkpoint()
+                self.last_ckpt_version = self.current_param_version
                 # wake replicas to avoid OOM during checkpoint saving
                 # self.checkpoint_manager.update_weights()
 
     def _fit_postprocess_step(self):
         self.global_steps += 1
+        gc.collect()
+        try:
+            ctypes.CDLL("libc.so.6").malloc_trim(0)
+        except Exception:
+            pass
+        rss_gb = psutil.Process().memory_info().rss / (1024**3)
+        print(f"[FullyAsyncTrainer] Post-step GC: process RSS={rss_gb:.2f} GB")
 
     def _save_checkpoint(self):
         # Warning: Currently, to align the training process and metrics of colocate,
@@ -648,7 +700,7 @@ class FullyAsyncTrainer(SeparateRayPPOTrainer):
                 if key.startswith("fully_async") or key.startswith("timing_s"):
                     metrics[key] = value
 
-    async def _trigger_parameter_sync_after_step(self, validate: bool = False):
+    async def _trigger_parameter_sync_after_step(self, validate: bool = False, global_steps: int = 0):
         """
         Trigger parameter synchronization after training step
         This ensures rollouter always uses the latest trained parameters

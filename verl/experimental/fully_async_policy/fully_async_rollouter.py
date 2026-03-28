@@ -109,7 +109,10 @@ class FullyAsyncRollouter(SeparateRayPPOTrainer):
         from verl.utils.dataset.rl_dataset import collate_fn
 
         train_dataset = create_rl_dataset(config.data.train_files, config.data, tokenizer, processor)
-        val_dataset = create_rl_dataset(config.data.val_files, config.data, tokenizer, processor)
+        val_dataset = create_rl_dataset(
+            config.data.val_files, config.data, tokenizer, processor,
+            max_samples=config.data.get("val_max_samples", -1),
+        )
         train_sampler = create_rl_sampler(config.data, train_dataset)
 
         self._validate_config()
@@ -210,7 +213,8 @@ class FullyAsyncRollouter(SeparateRayPPOTrainer):
                 / (self.required_samples * self.config.async_training.trigger_parameter_sync_step)
             )
 
-            self.max_concurrent_samples = len(self.async_rollout_manager.server_handles) * 16
+            max_per_handle = self.config.async_training.get("max_concurrent_samples_per_handle", 16)
+            self.max_concurrent_samples = len(self.async_rollout_manager.server_handles) * max_per_handle
             self.max_concurrent_samples = min(self.max_concurrent_samples, self.max_required_samples)
             self.max_queue_size = self.max_required_samples
 
@@ -298,7 +302,7 @@ class FullyAsyncRollouter(SeparateRayPPOTrainer):
     ):
         val_metrics = None
         with marked_timer("rollouter/validate_time", timing_raw, color="green"):
-            val_metrics: dict = self._validate(use_trainer_do_validate)
+            val_metrics: dict = self._validate(use_trainer_do_validate, wandb_step=version)
         data = ValidateMetrics(
             timing_raw=timing_raw, metrics=val_metrics, global_steps=global_steps, param_version=version
         )
@@ -421,12 +425,19 @@ class FullyAsyncRollouter(SeparateRayPPOTrainer):
         await self._init_async_rollout_manager()
 
     def _create_actor_rollout_classes(self):
+        # Resolve OmegaConf interpolations while the full config tree is available.
+        # When actor_rollout_ref is serialized to Ray workers, cross-tree references
+        # (global_profiler.*, etc.) break because the parent config is no longer reachable.
+        from omegaconf import OmegaConf
+        resolved_config = OmegaConf.to_container(self.config.actor_rollout_ref, resolve=True)
+        resolved_config = OmegaConf.create(resolved_config)
+
         # only create rollout
         for role in [Role.Rollout]:
             resource_pool = self.resource_pool_manager.get_resource_pool(role)
             role_cls = RayClassWithInitArgs(
                 cls=self.role_worker_mapping[role],
-                config=self.config.actor_rollout_ref,
+                config=resolved_config,
                 role=str(role),
             )
             self.resource_pool_to_cls[resource_pool][str(role)] = role_cls
